@@ -312,8 +312,7 @@ fn read_processes(warnings: &mut Vec<String>) -> Vec<ProcInfo> {
     let base = buf.bytes().as_ptr() as usize;
     let mut out = Vec::new();
     let mut off = 0usize;
-    loop {
-        let Some(p) = buf.read::<SYSTEM_PROCESS_INFORMATION>(off) else { break };
+    while let Some(p) = buf.read::<SYSTEM_PROCESS_INFORMATION>(off) {
         let pid = p.UniqueProcessId as u32;
         let mut name = String::new();
         if !p.ImageName.Buffer.is_null() && p.ImageName.Length > 0 {
@@ -580,6 +579,7 @@ fn memory_ranges() -> Result<Vec<(u64, u64)>, String> {
             buf[0] = version as u64;
             let (st, ret) = superfetch(SuperfetchMemoryRangesQuery, buf.as_mut_ptr() as *mut c_void, size);
             if st == STATUS_BUFFER_TOO_SMALL || st == STATUS_INFO_LENGTH_MISMATCH {
+                errors.push(format!("v{version}: {} for {size} bytes", ntstatus(st)));
                 size = (ret as usize).max(size * 2).next_multiple_of(8);
                 continue;
             }
@@ -717,7 +717,8 @@ fn match_process_keys(snap: &Snapshot, by_key: &HashMap<u64, [u64; 3]>, d: &mut 
         return;
     }
     let mut best: Option<(u64, HashMap<u64, usize>, String)> = None;
-    let mut candidates: Vec<(String, Box<dyn Fn(&ProcInfo) -> u64>)> = vec![("pid".into(), Box::new(|p: &ProcInfo| p.pid as u64))];
+    type KeyFn = Box<dyn Fn(&ProcInfo) -> u64>;
+    let mut candidates: Vec<(String, KeyFn)> = vec![("pid".into(), Box::new(|p: &ProcInfo| p.pid as u64))];
     for s in 0..=12u32 {
         candidates.push((format!("key>>{s}"), Box::new(move |p: &ProcInfo| (p.unique_key >> s) & M48)));
     }

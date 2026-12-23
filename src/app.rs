@@ -1082,7 +1082,7 @@ under its name in Task Manager: kernel memory held by its drivers, and an estima
             let total_private: u64 = snap.procs.iter().map(|p| p.private_ws).sum();
             ui.weak(format!("{} processes · {} private in RAM", snap.procs.len(), fmt_bytes(total_private)));
         });
-        ui.weak("\"Private\" is what Task Manager shows. \"Shared / mapped\" is DLLs and files the process maps, also counted by every other process that maps them. \"Committed\" includes memory that's been compressed or paged out.");
+        ui.weak("\"Private\" is what Task Manager shows. \"Shared / mapped\" is DLLs and files the process maps, also counted by every other process that maps them. \"Committed\" also includes memory that's compressed, paged out or reserved but never used.");
         ui.add_space(4.0);
 
         struct Row {
@@ -1173,61 +1173,63 @@ under its name in Task Manager: kernel memory held by its drivers, and an estima
 
         let has_delta = self.baseline.is_some();
         let mut sort = self.proc_sort;
-        let mut table = TableBuilder::new(ui)
-            .id_salt("procs")
-            .striped(true)
-            .resizable(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(260.0).at_least(120.0).clip(true))
-            .column(Column::initial(70.0))
-            .columns(Column::initial(110.0), 4)
-            .columns(Column::initial(80.0), 2);
-        if has_delta {
-            table = table.column(Column::initial(110.0));
-        }
-        table
-            .header(26.0, |mut h| {
-                let mut cols = vec![
-                    (ProcCol::Name, "Name"),
-                    (ProcCol::Pid, "PID"),
-                    (ProcCol::Private, "Private (RAM)"),
-                    (ProcCol::Shared, "Shared / mapped"),
-                    (ProcCol::Ws, "Total working set"),
-                    (ProcCol::Commit, "Committed"),
-                    (ProcCol::Threads, "Threads"),
-                    (ProcCol::Handles, "Handles"),
-                ];
-                if has_delta {
-                    cols.push((ProcCol::Delta, "Δ private"));
-                }
-                for (c, label) in cols {
-                    h.col(|ui| sort_header(ui, label, c, !matches!(c, ProcCol::Name | ProcCol::Pid), &mut sort));
-                }
-            })
-            .body(|body| {
-                body.rows(22.0, rows.len(), |mut row| {
-                    let r = &rows[row.index()];
-                    row.col(|ui| {
-                        if r.special {
-                            ui.label(RichText::new("OS").small().color(Color32::WHITE).background_color(Color32::from_rgb(92, 107, 192)))
-                                .on_hover_text("Part of Windows itself; Task Manager hides or understates this one.");
-                        }
-                        ui.label(&r.name);
-                    });
-                    row.col(|ui| {
-                        ui.weak(&r.pid);
-                    });
-                    for v in [r.private, r.shared, r.ws, r.commit] {
-                        row.col(|ui| num(ui, &fmt_bytes(v)));
-                    }
-                    for v in [r.threads, r.handles] {
-                        row.col(|ui| num(ui, &v.to_string()));
-                    }
+        egui::ScrollArea::horizontal().id_salt("procs-x").show(ui, |ui| {
+            let mut table = TableBuilder::new(ui)
+                .id_salt("procs")
+                .striped(true)
+                .resizable(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(260.0).at_least(120.0).clip(true))
+                .column(Column::initial(70.0))
+                .columns(Column::initial(110.0), 4)
+                .columns(Column::initial(80.0), 2);
+            if has_delta {
+                table = table.column(Column::initial(110.0));
+            }
+            table
+                .header(26.0, |mut h| {
+                    let mut cols = vec![
+                        (ProcCol::Name, "Name"),
+                        (ProcCol::Pid, "PID"),
+                        (ProcCol::Private, "Private (RAM)"),
+                        (ProcCol::Shared, "Shared / mapped"),
+                        (ProcCol::Ws, "Total working set"),
+                        (ProcCol::Commit, "Committed"),
+                        (ProcCol::Threads, "Threads"),
+                        (ProcCol::Handles, "Handles"),
+                    ];
                     if has_delta {
-                        row.col(|ui| delta_label(ui, r.delta.unwrap_or(0)));
+                        cols.push((ProcCol::Delta, "Δ private"));
                     }
+                    for (c, label) in cols {
+                        h.col(|ui| sort_header(ui, label, c, !matches!(c, ProcCol::Name | ProcCol::Pid), &mut sort));
+                    }
+                })
+                .body(|body| {
+                    body.rows(22.0, rows.len(), |mut row| {
+                        let r = &rows[row.index()];
+                        row.col(|ui| {
+                            if r.special {
+                                ui.label(RichText::new("OS").small().color(Color32::WHITE).background_color(Color32::from_rgb(92, 107, 192)))
+                                    .on_hover_text("Part of Windows itself; Task Manager hides or understates this one.");
+                            }
+                            ui.label(&r.name);
+                        });
+                        row.col(|ui| {
+                            ui.weak(&r.pid);
+                        });
+                        for v in [r.private, r.shared, r.ws, r.commit] {
+                            row.col(|ui| num(ui, &fmt_bytes(v)));
+                        }
+                        for v in [r.threads, r.handles] {
+                            row.col(|ui| num(ui, &v.to_string()));
+                        }
+                        if has_delta {
+                            row.col(|ui| delta_label(ui, r.delta.unwrap_or(0)));
+                        }
+                    });
                 });
-            });
+        });
         self.proc_sort = sort;
     }
 
@@ -1241,7 +1243,7 @@ under its name in Task Manager: kernel memory held by its drivers, and an estima
             "Drivers label every kernel allocation with a 4-letter tag. This tab lists the tags and searches every installed driver file \
 to find who uses each one. A tag that keeps growing after you set a baseline is a leak; its driver is the culprit.",
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Filter:");
             ui.add(egui::TextEdit::singleline(&mut self.pool_filter).desired_width(160.0));
             ui.separator();
@@ -1297,70 +1299,72 @@ to find who uses each one. A tag that keeps growing after you set a baseline is 
 
         let has_delta = self.baseline.is_some();
         let mut sort = self.pool_sort;
-        let mut table = TableBuilder::new(ui)
-            .id_salt("pool")
-            .striped(true)
-            .resizable(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(70.0))
-            .columns(Column::initial(100.0), 3)
-            .column(Column::initial(90.0));
-        if has_delta {
-            table = table.column(Column::initial(100.0));
-        }
-        table = table.column(Column::initial(230.0).clip(true)).column(Column::remainder().clip(true));
-        table
-            .header(26.0, |mut h| {
-                let mut cols = vec![
-                    (PoolCol::Tag, "Tag"),
-                    (PoolCol::Nonpaged, "Nonpaged"),
-                    (PoolCol::Paged, "Paged"),
-                    (PoolCol::Total, "Total"),
-                    (PoolCol::Allocs, "Allocations"),
-                ];
-                if has_delta {
-                    cols.push((PoolCol::Delta, "Δ since baseline"));
-                }
-                cols.push((PoolCol::Owner, "Likely driver"));
-                for (c, label) in cols {
-                    h.col(|ui| sort_header(ui, label, c, !matches!(c, PoolCol::Tag | PoolCol::Owner), &mut sort));
-                }
-                h.col(|ui| {
-                    ui.strong("Description");
-                });
-            })
-            .body(|body| {
-                body.rows(22.0, rows.len(), |mut row| {
-                    let (t, o, d) = rows[row.index()];
-                    row.col(|ui| {
-                        ui.label(RichText::new(format!("'{}'", t.tag)).monospace().strong());
-                    });
-                    for v in [t.nonpaged, t.paged, t.total()] {
-                        row.col(|ui| num(ui, &fmt_bytes(v)));
-                    }
-                    row.col(|ui| num(ui, &(t.paged_outstanding + t.nonpaged_outstanding).to_string()));
+        egui::ScrollArea::horizontal().id_salt("pool-x").show(ui, |ui| {
+            let mut table = TableBuilder::new(ui)
+                .id_salt("pool")
+                .striped(true)
+                .resizable(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(70.0))
+                .columns(Column::initial(100.0), 3)
+                .column(Column::initial(90.0));
+            if has_delta {
+                table = table.column(Column::initial(100.0));
+            }
+            table = table.column(Column::initial(230.0).clip(true)).column(Column::remainder().at_least(200.0).clip(true));
+            table
+                .header(26.0, |mut h| {
+                    let mut cols = vec![
+                        (PoolCol::Tag, "Tag"),
+                        (PoolCol::Nonpaged, "Nonpaged"),
+                        (PoolCol::Paged, "Paged"),
+                        (PoolCol::Total, "Total"),
+                        (PoolCol::Allocs, "Allocations"),
+                    ];
                     if has_delta {
-                        row.col(|ui| delta_label(ui, d.unwrap_or(0)));
+                        cols.push((PoolCol::Delta, "Δ since baseline"));
                     }
-                    row.col(|ui| {
-                        if o.drivers.is_empty() {
-                            ui.weak(match self.owners.contains_key(&t.tag) {
-                                true => "not found",
-                                false if self.owner_scan_running || self.owner_scan_due.is_some() => "…",
-                                false => "not looked up yet",
-                            });
-                        } else {
-                            ui.label(o.drivers[0].as_str()).on_hover_text(format!("Candidates: {}", o.drivers.join(", ")));
-                            if o.drivers.len() > 1 {
-                                ui.weak(format!("+{}", o.drivers.len() - 1));
-                            }
-                        }
+                    cols.push((PoolCol::Owner, "Likely driver"));
+                    for (c, label) in cols {
+                        h.col(|ui| sort_header(ui, label, c, !matches!(c, PoolCol::Tag | PoolCol::Owner), &mut sort));
+                    }
+                    h.col(|ui| {
+                        ui.strong("Description");
                     });
-                    row.col(|ui| {
-                        ui.weak(o.description.as_deref().unwrap_or(""));
+                })
+                .body(|body| {
+                    body.rows(22.0, rows.len(), |mut row| {
+                        let (t, o, d) = rows[row.index()];
+                        row.col(|ui| {
+                            ui.label(RichText::new(format!("'{}'", t.tag)).monospace().strong());
+                        });
+                        for v in [t.nonpaged, t.paged, t.total()] {
+                            row.col(|ui| num(ui, &fmt_bytes(v)));
+                        }
+                        row.col(|ui| num(ui, &(t.paged_outstanding + t.nonpaged_outstanding).to_string()));
+                        if has_delta {
+                            row.col(|ui| delta_label(ui, d.unwrap_or(0)));
+                        }
+                        row.col(|ui| {
+                            if o.drivers.is_empty() {
+                                ui.weak(match self.owners.contains_key(&t.tag) {
+                                    true => "not found",
+                                    false if self.owner_scan_running || self.owner_scan_due.is_some() => "…",
+                                    false => "not looked up yet",
+                                });
+                            } else {
+                                ui.label(o.drivers[0].as_str()).on_hover_text(format!("Candidates: {}", o.drivers.join(", ")));
+                                if o.drivers.len() > 1 {
+                                    ui.weak(format!("+{}", o.drivers.len() - 1));
+                                }
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.weak(o.description.as_deref().unwrap_or(""));
+                        });
                     });
                 });
-            });
+        });
         self.pool_sort = sort;
     }
 
@@ -1426,44 +1430,46 @@ It takes a few seconds and needs administrator rights.",
                 if d.list_total(5) > 0 {
                     rows.push(("Bad pages".into(), "bad", [0, 0, 0, d.list_total(5)]));
                 }
-                TableBuilder::new(ui)
-                    .id_salt("deepuse")
-                    .striped(true)
-                    .vscroll(false)
-                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(300.0).clip(true))
-                    .columns(Column::initial(100.0), 4)
-                    .column(Column::remainder().at_least(120.0))
-                    .header(26.0, |mut h| {
-                        for t in ["Use", "Active", "Standby", "Modified", "Total"] {
-                            h.col(|ui| {
-                                ui.strong(t);
-                            });
-                        }
-                        h.col(|_| {});
-                    })
-                    .body(|mut body| {
-                        for (name, key, v) in &rows {
-                            body.row(24.0, |mut row| {
-                                row.col(|ui| {
-                                    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                                    ui.painter().rect_filled(r, 3.0, color_for(key));
-                                    ui.label(name.as_str());
+                egui::ScrollArea::horizontal().id_salt("deepuse-x").show(ui, |ui| {
+                    TableBuilder::new(ui)
+                        .id_salt("deepuse")
+                        .striped(true)
+                        .vscroll(false)
+                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                        .column(Column::initial(300.0).clip(true))
+                        .columns(Column::initial(100.0), 4)
+                        .column(Column::remainder().at_least(120.0))
+                        .header(26.0, |mut h| {
+                            for t in ["Use", "Active", "Standby", "Modified", "Total"] {
+                                h.col(|ui| {
+                                    ui.strong(t);
                                 });
-                                for x in v {
-                                    row.col(|ui| num(ui, &fmt_bytes(*x)));
-                                }
-                                row.col(|ui| {
-                                    let w = ui.available_width().min(220.0);
-                                    let (bar, _) = ui.allocate_exact_size(egui::vec2(w, 8.0), Sense::hover());
-                                    ui.painter().rect_filled(bar, 4.0, pal.track);
-                                    let mut fill = bar;
-                                    fill.set_width(bar.width() * (v[3] as f32 / biggest as f32).clamp(0.0, 1.0));
-                                    ui.painter().rect_filled(fill, 4.0, color_for(key));
+                            }
+                            h.col(|_| {});
+                        })
+                        .body(|mut body| {
+                            for (name, key, v) in &rows {
+                                body.row(24.0, |mut row| {
+                                    row.col(|ui| {
+                                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                                        ui.painter().rect_filled(r, 3.0, color_for(key));
+                                        ui.label(name.as_str());
+                                    });
+                                    for x in v {
+                                        row.col(|ui| num(ui, &fmt_bytes(*x)));
+                                    }
+                                    row.col(|ui| {
+                                        let w = ui.available_width().min(220.0);
+                                        let (bar, _) = ui.allocate_exact_size(egui::vec2(w, 8.0), Sense::hover());
+                                        ui.painter().rect_filled(bar, 4.0, pal.track);
+                                        let mut fill = bar;
+                                        fill.set_width(bar.width() * (v[3] as f32 / biggest as f32).clamp(0.0, 1.0));
+                                        ui.painter().rect_filled(fill, 4.0, color_for(key));
+                                    });
                                 });
-                            });
-                        }
-                    });
+                            }
+                        });
+                });
             });
             if !d.procs.is_empty() {
                 ui.add_space(14.0);
@@ -1474,36 +1480,38 @@ It takes a few seconds and needs administrator rights.",
                     ui.add_space(6.0);
                     let mut procs: Vec<&DeepProc> = d.procs.iter().filter(|p| p.active + p.standby + p.modified > 0).collect();
                     procs.sort_by_key(|p| std::cmp::Reverse(p.active + p.standby + p.modified));
-                    TableBuilder::new(ui)
-                        .id_salt("deepprocs")
-                        .striped(true)
-                        .vscroll(false)
-                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .column(Column::initial(300.0).clip(true))
-                        .column(Column::initial(70.0))
-                        .columns(Column::initial(100.0), 4)
-                        .header(26.0, |mut h| {
-                            for t in ["Process", "PID", "Active", "Standby", "Modified", "Total"] {
-                                h.col(|ui| {
-                                    ui.strong(t);
-                                });
-                            }
-                        })
-                        .body(|mut body| {
-                            for p in procs.iter().take(80) {
-                                body.row(22.0, |mut row| {
-                                    row.col(|ui| {
-                                        ui.label(&p.name);
+                    egui::ScrollArea::horizontal().id_salt("deepprocs-x").show(ui, |ui| {
+                        TableBuilder::new(ui)
+                            .id_salt("deepprocs")
+                            .striped(true)
+                            .vscroll(false)
+                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                            .column(Column::initial(300.0).clip(true))
+                            .column(Column::initial(70.0))
+                            .columns(Column::initial(100.0), 4)
+                            .header(26.0, |mut h| {
+                                for t in ["Process", "PID", "Active", "Standby", "Modified", "Total"] {
+                                    h.col(|ui| {
+                                        ui.strong(t);
                                     });
-                                    row.col(|ui| {
-                                        ui.weak(p.pid.to_string());
+                                }
+                            })
+                            .body(|mut body| {
+                                for p in procs.iter().take(80) {
+                                    body.row(22.0, |mut row| {
+                                        row.col(|ui| {
+                                            ui.label(&p.name);
+                                        });
+                                        row.col(|ui| {
+                                            ui.weak(p.pid.to_string());
+                                        });
+                                        for v in [p.active, p.standby, p.modified, p.active + p.standby + p.modified] {
+                                            row.col(|ui| num(ui, &fmt_bytes(v)));
+                                        }
                                     });
-                                    for v in [p.active, p.standby, p.modified, p.active + p.standby + p.modified] {
-                                        row.col(|ui| num(ui, &fmt_bytes(v)));
-                                    }
-                                });
-                            }
-                        });
+                                }
+                            });
+                    });
                 });
             }
         });
