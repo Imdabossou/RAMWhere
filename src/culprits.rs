@@ -147,6 +147,11 @@ const WINDOWS_DRIVERS: &[&str] = &[
     "ntoskrnl.exe", "win32k", "win32k.sys", "win32kbase.sys", "win32kfull.sys", "verifier", "ntfs.sys", "tcpip.sys", "netio.sys", "ndis.sys",
     "afd.sys", "dxgkrnl.sys", "fltmgr.sys", "refs.sys", "storport.sys", "volsnap.sys", "cng.sys", "ksecdd.sys", "http.sys", "srv2.sys",
     "mrxsmb.sys", "rdbss.sys", "fvevol.sys", "wof.sys", "cldflt.sys", "ci.dll", "clfs.sys", "acpi.sys", "pci.sys",
+    "hal.dll", "dxgmms1.sys", "dxgmms2.sys", "watchdog.sys", "ks.sys", "portcls.sys", "hdaudbus.sys", "condrv.sys", "mup.sys", "luafv.sys",
+    "bindflt.sys", "wcifs.sys", "msrpc.sys", "tdx.sys", "wfplwfs.sys", "fwpkclnt.sys", "partmgr.sys", "volmgr.sys", "classpnp.sys", "disk.sys",
+    "stornvme.sys", "storahci.sys", "spaceport.sys", "usbxhci.sys", "usbhub3.sys", "ucx01000.sys", "wdf01000.sys", "hidclass.sys",
+    "srvnet.sys", "mrxsmb20.sys", "exfat.sys", "fastfat.sys", "npfs.sys", "msfs.sys", "ksecpkg.sys", "rdyboost.sys", "pacer.sys",
+    "nwifi.sys", "vwififlt.sys", "bthport.sys", "mountmgr.sys", "fileinfo.sys", "iorate.sys", "tm.sys", "pshed.dll", "cimfs.sys",
 ];
 
 fn lookup(file: &str) -> Option<&'static Known> {
@@ -167,11 +172,13 @@ pub struct Offender {
     pub kind: Option<Kind>,
     /// Private memory in RAM: the part Task Manager shows.
     pub private_ram: u64,
-    /// Committed but not in RAM: compressed or in the pagefile.
+    /// Estimated share of the Memory Compression store.
     pub compressed: u64,
+    /// Committed but not in RAM under its own name: compressed, in the pagefile, or never used.
+    pub not_resident: u64,
     /// Kernel pool owned by this product's drivers.
     pub kernel_pool: u64,
-    /// Growth of kernel pool since the baseline, if one is set.
+    /// Growth since the baseline, if one is set.
     pub pool_growth: Option<i64>,
     pub private_growth: Option<i64>,
     pub vm: u64,
@@ -194,6 +201,28 @@ impl Offender {
 
 fn entry<'a>(map: &'a mut HashMap<String, Offender>, key: &str, name: &str, vendor: &str, kind: Option<Kind>) -> &'a mut Offender {
     map.entry(key.to_string()).or_insert_with(|| Offender { key: key.into(), name: name.into(), vendor: vendor.into(), kind, ..Default::default() })
+}
+
+/// The part of a process's memory that is in RAM. For the OS pseudo-processes that's the whole
+/// working set.
+fn in_ram(p: &ProcInfo) -> u64 {
+    if matches!(special_kind(&p.name), Some(SpecialProc::SecureSystem | SpecialProc::Registry)) { p.ws } else { p.private_ws }
+}
+
+/// Which entry a process belongs to, or None if it's accounted for elsewhere.
+fn entry_for_process<'a>(map: &'a mut HashMap<String, Offender>, p: &ProcInfo) -> Option<&'a mut Offender> {
+    Some(match special_kind(&p.name) {
+        // Its contents belong to other processes and are shared out between them as "compressed".
+        Some(SpecialProc::MemoryCompression) => return None,
+        Some(SpecialProc::VmWorker) => entry(map, "vm", "Virtual machines / WSL2 / Docker", "", Some(Kind::Vm)),
+        Some(SpecialProc::SecureSystem) => entry(map, "vbs", "Virtualization-based security (Secure System)", "Microsoft", Some(Kind::Windows)),
+        Some(SpecialProc::Registry) => entry(map, "registry", "Windows registry", "Microsoft", Some(Kind::Windows)),
+        None if p.pid == 0 => return None,
+        None => match lookup(&p.name) {
+            Some(kn) => entry(map, kn.product, kn.product, kn.vendor, Some(kn.kind)),
+            None => entry(map, &format!("proc:{}", p.name.to_ascii_lowercase()), &p.name, "", None),
+        },
+    })
 }
 
 fn strong_owner(o: &TagOwner) -> Option<String> {
@@ -235,37 +264,39 @@ pub fn compute(snap: &Snapshot, owners: &HashMap<String, TagOwner>, baseline: Op
     }
 
     // Processes.
-    let base_procs: Option<HashMap<(u32, &str), u64>> = baseline.map(|b| b.procs.iter().map(|p| ((p.pid, p.name.as_str()), p.private_ws)).collect());
     for p in &snap.procs {
-        if p.pid == 0 {
-            continue;
-        }
-        let o = match special_kind(&p.name) {
-            // Its contents belong to other processes and are charged to them as "compressed".
-            Some(SpecialProc::MemoryCompression) => continue,
-            Some(SpecialProc::VmWorker) => {
-                let o = entry(&mut map, "vm", "Virtual machines / WSL2 / Docker", "", Some(Kind::Vm));
-                o.vm += p.private_ws;
-                o.processes.push((p.name.clone(), p.pid, p.private_ws));
-                continue;
+        let Some(o) = entry_for_process(&mut map, p) else { continue };
+        let ram = in_ram(p);
+        o.processes.push((p.name.clone(), p.pid, ram));
+        match special_kind(&p.name) {
+            Some(SpecialProc::VmWorker) => o.vm += ram,
+            Some(_) => o.private_ram += ram,
+            None => {
+                o.private_ram += ram;
+                o.not_resident += p.private_commit.saturating_sub(ram);
             }
-            Some(SpecialProc::SecureSystem) => entry(&mut map, "vbs", "Virtualization-based security (Secure System)", "Microsoft", Some(Kind::Windows)),
-            Some(SpecialProc::Registry) => entry(&mut map, "registry", "Windows registry", "Microsoft", Some(Kind::Windows)),
-            None => match lookup(&p.name) {
-                Some(kn) => entry(&mut map, kn.product, kn.product, kn.vendor, Some(kn.kind)),
-                None => {
-                    let name = p.name.clone();
-                    entry(&mut map, &format!("proc:{}", name.to_ascii_lowercase()), &name, "", None)
-                }
-            },
-        };
-        let in_ram = if matches!(special_kind(&p.name), Some(SpecialProc::SecureSystem | SpecialProc::Registry)) { p.ws } else { p.private_ws };
-        o.private_ram += in_ram;
-        o.compressed += p.private_commit.saturating_sub(in_ram);
-        o.processes.push((p.name.clone(), p.pid, in_ram));
-        if let Some(b) = &base_procs {
-            let before = *b.get(&(p.pid, p.name.as_str())).unwrap_or(&0) as i64;
-            *o.private_growth.get_or_insert(0) += p.private_ws as i64 - before;
+        }
+    }
+    // Compare whole products rather than single processes, so one that restarts its helpers
+    // (browsers do it all the time) doesn't look like it's growing.
+    if let Some(b) = baseline {
+        for o in map.values_mut().filter(|o| !o.processes.is_empty()) {
+            o.private_growth = Some((o.private_ram + o.vm) as i64);
+        }
+        for p in &b.procs {
+            if let Some(g) = entry_for_process(&mut map, p).and_then(|o| o.private_growth.as_mut()) {
+                *g -= in_ram(p) as i64;
+            }
+        }
+    }
+
+    // Windows doesn't say whose pages are in the compression store, so share it out by how much
+    // each product has committed that isn't in RAM.
+    let store: u64 = snap.procs.iter().filter(|p| special_kind(&p.name) == Some(SpecialProc::MemoryCompression)).map(|p| p.ws).sum();
+    let not_resident: u64 = map.values().map(|o| o.not_resident).sum();
+    if not_resident > 0 {
+        for o in map.values_mut() {
+            o.compressed = ((store as u128 * o.not_resident as u128 / not_resident as u128) as u64).min(o.not_resident);
         }
     }
 
@@ -284,7 +315,7 @@ fn advice(o: &Offender) -> Vec<String> {
     if o.kernel_pool >= 64 << 20 {
         let tags: Vec<String> = o.tags.iter().take(3).map(|(t, b)| format!("'{t}' {}", fmt_bytes(*b))).collect();
         a.push(format!(
-            "Its drivers hold {} of kernel memory ({}). Kernel memory never shows in Task Manager and can't be compressed or paged out.",
+            "Its drivers hold {} of kernel memory ({}). Task Manager never lists kernel memory under a program's name.",
             fmt_bytes(o.kernel_pool),
             tags.join(", ")
         ));
@@ -292,8 +323,12 @@ fn advice(o: &Offender) -> Vec<String> {
     if let Some(g) = o.pool_growth.filter(|&g| g > 32 << 20) {
         a.push(format!("Its kernel memory has grown by {} since the baseline. Steady growth like this is a driver leak.", fmt_bytes(g as u64)));
     }
-    if o.compressed >= 128 << 20 {
-        a.push(format!("{} of its memory is compressed or in the pagefile (counted in Memory Compression, not under its own name).", fmt_bytes(o.compressed)));
+    if o.not_resident >= 128 << 20 {
+        a.push(format!(
+            "It has also asked Windows for {} that isn't in RAM under its name: compressed, in the pagefile, or never used. Around {} of that is probably in the Memory Compression store.",
+            fmt_bytes(o.not_resident),
+            fmt_bytes(o.compressed)
+        ));
     }
     let kind_advice = match o.kind {
         Some(Kind::Security) => "Security software. On a work PC IT installs and manages this, so don't remove it yourself: send them this report (Copy report). On your own PC, make sure only one antivirus is installed; two at once is a classic cause of high kernel memory.",
@@ -326,5 +361,26 @@ mod tests {
         assert!(cs.kernel_pool > 2 << 30);
         assert!(cs.processes.iter().any(|p| p.0 == "csfalconservice.exe"));
         assert_eq!(list[0].name, "CrowdStrike Falcon");
+    }
+
+    #[test]
+    fn compressed_shares_fit_in_the_store() {
+        let mut snap = crate::platform::mock_snapshot();
+        // Reserves a huge amount it never touches.
+        snap.procs[4].private_commit = 40 << 30;
+        let store = snap.procs.iter().find(|p| p.name == "Memory Compression").unwrap().ws;
+        let (list, _) = compute(&snap, &HashMap::new(), None, &HashMap::new());
+        assert!(list.iter().map(|o| o.compressed).sum::<u64>() <= store);
+    }
+
+    #[test]
+    fn restarted_process_is_not_growth() {
+        let base = crate::platform::mock_snapshot();
+        let mut now = base.clone();
+        for p in now.procs.iter_mut().filter(|p| p.name == "msedge.exe") {
+            p.pid += 5000;
+        }
+        let (list, _) = compute(&now, &HashMap::new(), Some(&base), &HashMap::new());
+        assert_eq!(list.iter().find(|o| o.name == "Microsoft Edge").unwrap().private_growth, Some(0));
     }
 }

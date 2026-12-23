@@ -96,7 +96,7 @@ pub fn offender_text(o: &crate::culprits::Offender) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "{} [{}]{}: total {} | in RAM {} | kernel {} | compressed/paged {}{}",
+        "{} [{}]{}: total {} | in RAM {} | kernel {} | compressed (est.) {} | not in RAM {}{}",
         o.name,
         o.kind.map(|k| k.label()).unwrap_or("App"),
         if o.vendor.is_empty() { String::new() } else { format!(" ({})", o.vendor) },
@@ -104,6 +104,7 @@ pub fn offender_text(o: &crate::culprits::Offender) -> String {
         fmt_bytes(o.private_ram),
         fmt_bytes(o.kernel_pool),
         fmt_bytes(o.compressed),
+        fmt_bytes(o.not_resident),
         if o.vm > 0 { format!(" | VMs {}", fmt_bytes(o.vm)) } else { String::new() }
     );
     if !o.drivers.is_empty() {
@@ -113,8 +114,10 @@ pub fn offender_text(o: &crate::culprits::Offender) -> String {
         let t: Vec<String> = o.tags.iter().take(6).map(|(t, b)| format!("'{t}' {}", fmt_bytes(*b))).collect();
         let _ = writeln!(s, "   pool tags: {}", t.join(", "));
     }
-    if let Some(g) = o.pool_growth.filter(|g| g.unsigned_abs() >= 1 << 20) {
-        let _ = writeln!(s, "   kernel growth since baseline: {}", crate::breakdown::fmt_delta(g));
+    for (what, growth) in [("kernel", o.pool_growth), ("process", o.private_growth)] {
+        if let Some(g) = growth.filter(|g| g.unsigned_abs() >= 1 << 20) {
+            let _ = writeln!(s, "   {what} growth since baseline: {}", crate::breakdown::fmt_delta(g));
+        }
     }
     let p: Vec<String> = o.processes.iter().take(6).map(|(n, pid, b)| format!("{n} ({pid}) {}", fmt_bytes(*b))).collect();
     if !p.is_empty() {

@@ -1,6 +1,7 @@
 //! Platform-independent data model: what we measured, plus the deep-scan result.
 
 use serde::Serialize;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ProcInfo {
@@ -59,6 +60,41 @@ pub struct PoolTag {
     pub nonpaged: u64,
     pub paged_outstanding: u64,
     pub nonpaged_outstanding: u64,
+}
+
+/// A kernel module on disk that may own pool tags.
+#[derive(Clone, Debug)]
+pub struct DriverFile {
+    pub path: PathBuf,
+    /// Loaded right now, so it can actually be holding memory.
+    pub loaded: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl PoolTag {
+    /// Printable form of a tag. Other bytes are escaped, so two different tags never look the same.
+    pub fn display(raw: [u8; 4]) -> String {
+        raw.iter().map(|&b| if (0x20..0x7f).contains(&b) { (b as char).to_string() } else { format!("\\x{b:02x}") }).collect()
+    }
+
+    /// Adds up entries for the same tag: Windows lists protected and normal allocations separately.
+    pub fn merge(tags: Vec<PoolTag>) -> Vec<PoolTag> {
+        let mut index = std::collections::HashMap::new();
+        let mut out: Vec<PoolTag> = Vec::with_capacity(tags.len());
+        for t in tags {
+            let i = *index.entry(t.raw).or_insert(out.len());
+            if i == out.len() {
+                out.push(t);
+                continue;
+            }
+            let o = &mut out[i];
+            o.paged += t.paged;
+            o.nonpaged += t.nonpaged;
+            o.paged_outstanding += t.paged_outstanding;
+            o.nonpaged_outstanding += t.nonpaged_outstanding;
+        }
+        out
+    }
 }
 
 impl PoolTag {
@@ -170,5 +206,23 @@ pub struct DeepScan {
 impl DeepScan {
     pub fn list_total(&self, l: usize) -> u64 {
         self.by_use_list.iter().map(|r| r[l]).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unprintable_tags_stay_distinct() {
+        assert_eq!(PoolTag::display(*b"Irp "), "Irp ");
+        assert_ne!(PoolTag::display([1, 2, 3, 4]), PoolTag::display([1, 2, 3, 5]));
+    }
+
+    #[test]
+    fn same_tag_is_merged() {
+        let t = |raw: &[u8; 4], paged| PoolTag { tag: PoolTag::display(*raw), raw: *raw, paged, ..Default::default() };
+        let m = PoolTag::merge(vec![t(b"Proc", 10), t(b"File", 1), t(b"Proc", 5)]);
+        assert_eq!(m.iter().map(|t| (t.tag.as_str(), t.paged)).collect::<Vec<_>>(), [("Proc", 15), ("File", 1)]);
     }
 }

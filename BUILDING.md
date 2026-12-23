@@ -29,8 +29,10 @@ Built in Rust with [egui](https://github.com/emilk/egui).
 - `src/platform/windows.rs` reads the kernel counters. `src/platform/mock.rs` provides simulated data on other systems.
 - `src/breakdown.rs` sorts memory into categories: apps, kernel pools, Memory Compression, VBS, WSL2 and VMs, file cache, standby, modified, free and hardware-reserved.
 - `src/culprits.rs` is the built-in list of known drivers and programs used for "What's using it". Additions are welcome.
-- `src/pooltags.rs` matches kernel pool tags to the driver files that allocate them.
+- `src/pooltags.rs` matches kernel pool tags to the driver files that allocate them. Loaded drivers rank above ones that are only on disk.
 - `src/report.rs` writes the text and JSON reports.
+
+Theme and refresh choices are kept in `%LOCALAPPDATA%\RAMWhere\settings.json`.
 
 ## Status
 

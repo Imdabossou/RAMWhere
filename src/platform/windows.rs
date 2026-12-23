@@ -17,14 +17,13 @@ use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenElevation, LUID_AND_ATTRIBUTES,
     SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    K32EnumDeviceDrivers, K32GetDeviceDriverFileNameW, K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
-};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::SystemInformation::{
     GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 type NTSTATUS = i32;
@@ -40,6 +39,7 @@ const STATUS_BUFFER_TOO_SMALL: NTSTATUS = 0xC000_0023u32 as i32;
 const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005u32 as i32;
 
 const SystemProcessInformation: u32 = 5;
+const SystemModuleInformation: u32 = 11;
 const SystemFileCacheInformation: u32 = 21;
 const SystemPoolTagInformation: u32 = 22;
 const SystemExtendedProcessInformation: u32 = 57;
@@ -100,6 +100,22 @@ const _: () = assert!(offset_of!(SYSTEM_PROCESS_INFORMATION, ImageName) == 56);
 const _: () = assert!(offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId) == 80);
 const _: () = assert!(offset_of!(SYSTEM_PROCESS_INFORMATION, WorkingSetSize) == 144);
 const _: () = assert!(offset_of!(SYSTEM_PROCESS_INFORMATION, PrivatePageCount) == 200);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RTL_PROCESS_MODULE_INFORMATION {
+    Section: usize,
+    MappedBase: usize,
+    ImageBase: usize,
+    ImageSize: u32,
+    Flags: u32,
+    LoadOrderIndex: u16,
+    InitOrderIndex: u16,
+    LoadCount: u16,
+    OffsetToFileName: u16,
+    FullPathName: [u8; 256],
+}
+const _: () = assert!(size_of::<RTL_PROCESS_MODULE_INFORMATION>() == 296);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -212,11 +228,12 @@ fn enable_privilege(name: &str) -> bool {
     }
 }
 
-pub fn relaunch_elevated() -> Result<(), String> {
+pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe_w = wide(&exe.to_string_lossy());
     let verb = wide("runas");
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), exe_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    let args_w = wide(args);
+    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), exe_w.as_ptr(), args_w.as_ptr(), std::ptr::null(), SW_SHOWNORMAL) };
     if r as isize > 32 {
         Ok(())
     } else {
@@ -226,6 +243,20 @@ pub fn relaunch_elevated() -> Result<(), String> {
 
 pub fn is_simulated() -> bool {
     false
+}
+
+/// The user's real Desktop, which is often redirected to OneDrive.
+pub fn desktop_dir() -> Option<PathBuf> {
+    unsafe {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_Desktop, 0, std::ptr::null_mut(), &mut p);
+        let dir = (hr >= 0 && !p.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
+        });
+        CoTaskMemFree(p as *const c_void);
+        dir.filter(|d| d.is_dir())
+    }
 }
 
 fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
@@ -244,7 +275,8 @@ fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
 
 /// Opens Explorer with the file selected.
 pub fn open_location(path: &str) -> Result<(), String> {
-    shell_open("explorer.exe", Some(&format!("/select,\"{path}\"")))
+    // Full paths, because we may be elevated and must not pick up a same-named file from the current folder.
+    shell_open(&system_root().join("explorer.exe").to_string_lossy(), Some(&format!("/select,\"{path}\"")))
 }
 
 pub fn open_apps_settings() -> Result<(), String> {
@@ -252,7 +284,7 @@ pub fn open_apps_settings() -> Result<(), String> {
 }
 
 pub fn open_services() -> Result<(), String> {
-    shell_open("services.msc", None)
+    shell_open(&system_root().join(r"System32\services.msc").to_string_lossy(), None)
 }
 
 // ------------------------------------------------------------------ level 1
@@ -317,10 +349,6 @@ fn read_processes(warnings: &mut Vec<String>) -> Vec<ProcInfo> {
     out
 }
 
-fn tag_display(raw: [u8; 4]) -> String {
-    raw.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect()
-}
-
 fn read_pool(warnings: &mut Vec<String>) -> Vec<PoolTag> {
     let buf = match query(SystemPoolTagInformation, 512 * 1024) {
         Ok(b) => b,
@@ -339,7 +367,7 @@ fn read_pool(warnings: &mut Vec<String>) -> Vec<PoolTag> {
             continue;
         }
         out.push(PoolTag {
-            tag: tag_display(raw),
+            tag: PoolTag::display(raw),
             raw,
             paged: t.PagedUsed as u64,
             nonpaged: t.NonPagedUsed as u64,
@@ -347,7 +375,7 @@ fn read_pool(warnings: &mut Vec<String>) -> Vec<PoolTag> {
             nonpaged_outstanding: t.NonPagedAllocs.wrapping_sub(t.NonPagedFrees) as u64,
         });
     }
-    out
+    PoolTag::merge(out)
 }
 
 fn read_memory_lists(page: u64) -> Option<MemLists> {
@@ -414,7 +442,9 @@ pub fn collect() -> Snapshot {
     }
     snap.procs = read_processes(&mut snap.warnings);
     snap.pool = read_pool(&mut snap.warnings);
-    snap.vbs_running = Some(snap.procs.iter().any(|p| p.name.eq_ignore_ascii_case("Secure System")));
+    if !snap.procs.is_empty() {
+        snap.vbs_running = Some(snap.procs.iter().any(|p| p.name.eq_ignore_ascii_case("Secure System")));
+    }
     snap
 }
 
@@ -457,32 +487,39 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     }
 }
 
-/// Every kernel module we can find, loaded drivers first.
-pub fn driver_files() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    unsafe {
-        let mut bases = vec![std::ptr::null_mut::<c_void>(); 2048];
-        let mut needed = 0u32;
-        if K32EnumDeviceDrivers(bases.as_mut_ptr(), (bases.len() * size_of::<usize>()) as u32, &mut needed) != 0 {
-            let n = (needed as usize / size_of::<usize>()).min(bases.len());
-            for &b in &bases[..n] {
-                let mut name = [0u16; 520];
-                let len = K32GetDeviceDriverFileNameW(b, name.as_mut_ptr(), name.len() as u32);
-                if len > 0 {
-                    out.push(normalize_driver_path(&String::from_utf16_lossy(&name[..len as usize])));
-                }
-            }
+/// Paths of the kernel modules that are loaded now. Asking for them by load address
+/// (EnumDeviceDrivers) stopped working without admin rights in Windows 11 24H2, which hides the
+/// addresses; this list still has the names.
+fn loaded_modules() -> Vec<PathBuf> {
+    let Ok(buf) = query(SystemModuleInformation, 256 * 1024) else { return Vec::new() };
+    let count = buf.read::<u32>(0).unwrap_or(0) as usize;
+    let mut out = Vec::new();
+    for i in 0..count {
+        let Some(m) = buf.read::<RTL_PROCESS_MODULE_INFORMATION>(8 + i * size_of::<RTL_PROCESS_MODULE_INFORMATION>()) else { break };
+        let len = m.FullPathName.iter().position(|&b| b == 0).unwrap_or(m.FullPathName.len());
+        if len > 0 {
+            out.push(normalize_driver_path(&String::from_utf8_lossy(&m.FullPathName[..len])));
         }
     }
-    let root = system_root();
-    out.push(root.join(r"System32\ntoskrnl.exe"));
-    for f in ["win32k.sys", "win32kbase.sys", "win32kfull.sys"] {
-        out.push(root.join("System32").join(f));
-    }
-    walk(&root.join(r"System32\drivers"), &mut out, 0);
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|p| seen.insert(p.to_string_lossy().to_ascii_lowercase()));
     out
+}
+
+/// Every kernel module we can find, loaded drivers first, one per file name.
+pub fn driver_files() -> Vec<DriverFile> {
+    let root = system_root();
+    let mut loaded = loaded_modules();
+    for f in ["ntoskrnl.exe", "win32k.sys", "win32kbase.sys", "win32kfull.sys"] {
+        loaded.push(root.join("System32").join(f));
+    }
+    let mut others = Vec::new();
+    walk(&root.join(r"System32\drivers"), &mut others, 0);
+    let mut seen = std::collections::HashSet::new();
+    loaded
+        .into_iter()
+        .map(|path| DriverFile { path, loaded: true })
+        .chain(others.into_iter().map(|path| DriverFile { path, loaded: false }))
+        .filter(|d| d.path.file_name().is_some_and(|n| seen.insert(n.to_string_lossy().to_ascii_lowercase())))
+        .collect()
 }
 
 pub fn pooltag_txt_candidates() -> Vec<PathBuf> {
@@ -535,6 +572,7 @@ fn superfetch(class: u32, data: *mut c_void, len: usize) -> (NTSTATUS, u32) {
 /// Physical memory ranges as (base PFN, page count).
 fn memory_ranges() -> Result<Vec<(u64, u64)>, String> {
     // Version 2 layout: Version, Flags, RangeCount, (pad), ranges at +16. Version 1: Version, RangeCount, ranges at +8.
+    let mut errors = Vec::new();
     for (version, count_off, ranges_off) in [(2u32, 8usize, 16usize), (1, 4, 8)] {
         let mut size = 4096usize;
         for _ in 0..4 {
@@ -546,11 +584,13 @@ fn memory_ranges() -> Result<Vec<(u64, u64)>, String> {
                 continue;
             }
             if st < 0 {
+                errors.push(format!("v{version}: {}", ntstatus(st)));
                 break;
             }
             let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, size) };
             let count = u32::from_le_bytes(bytes[count_off..count_off + 4].try_into().unwrap()) as usize;
             if count == 0 || ranges_off + count * 16 > size {
+                errors.push(format!("v{version}: no usable ranges"));
                 break;
             }
             let mut out = Vec::with_capacity(count);
@@ -563,7 +603,7 @@ fn memory_ranges() -> Result<Vec<(u64, u64)>, String> {
             return Ok(out);
         }
     }
-    Err("Windows refused the physical memory range query. Deep Scan needs administrator rights.".into())
+    Err(format!("Windows refused the physical memory range query ({}). This Windows build may block the interface RAMMap uses.", errors.join(", ")))
 }
 
 pub fn deep_scan(snap: &Snapshot, progress: &dyn Fn(f32)) -> Result<DeepScan, String> {

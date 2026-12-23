@@ -6,42 +6,80 @@ use crate::theme::{self, card, palette, text_on};
 use crate::{culprits, platform, pooltags, report};
 use eframe::egui::{self, Color32, RichText, Sense, Stroke};
 use egui_extras::{Column, TableBuilder};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-const OWNER_SCAN_TOP: usize = 120;
+/// Shortest time between two searches of the driver files for newly seen pool tags.
+const OWNER_SCAN_GAP: Duration = Duration::from_secs(60);
+/// New tags smaller than this don't trigger another search; they're included when one runs.
+const OWNER_SCAN_MIN: u64 = 1 << 20;
+const INTERVALS: [f32; 4] = [1.0, 3.0, 10.0, 30.0];
 
-/// Marker that exists only while the GPU renderer is starting. If it survives to the next
-/// launch, the graphics driver crashed the process (e.g. Intel's Vulkan driver, igvk64.dll),
-/// which no in-process fallback can catch, so we go straight to OpenGL instead.
-fn renderer_marker() -> Option<PathBuf> {
+fn data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(|| std::env::temp_dir().into())?;
     let dir = base.join("RAMWhere");
     std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("gpu-renderer-starting"))
+    Some(dir)
 }
 
-static RENDERER_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Marker that exists only while the GPU renderer is starting. If it survives to the next
+/// launch, the graphics driver crashed the process (e.g. Intel's Vulkan driver, igvk64.dll),
+/// which no in-process fallback can catch, so we go straight to OpenGL instead. It holds the
+/// app version: OpenGL sticks until an update, which gets one new try at DirectX.
+fn renderer_marker() -> Option<PathBuf> {
+    Some(data_dir()?.join("gpu-renderer-starting"))
+}
 
-fn renderer_started() {
-    if !RENDERER_OK.swap(true, Ordering::Relaxed) {
-        if let Some(m) = renderer_marker() {
-            let _ = std::fs::remove_file(m);
+static RENDERER_OK: AtomicBool = AtomicBool::new(false);
+
+/// Choices remembered between launches.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    theme: egui::ThemePreference,
+    auto_refresh: bool,
+    interval: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { theme: egui::ThemePreference::System, auto_refresh: true, interval: 3.0 }
+    }
+}
+
+impl Settings {
+    fn parse(text: &str) -> Self {
+        let mut s: Settings = serde_json::from_str(text).unwrap_or_default();
+        if !INTERVALS.contains(&s.interval) {
+            s.interval = Settings::default().interval;
+        }
+        s
+    }
+
+    fn load() -> Self {
+        let text = data_dir().and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok());
+        text.map(|t| Self::parse(&t)).unwrap_or_default()
+    }
+
+    fn save(&self) {
+        if let (Some(d), Ok(t)) = (data_dir(), serde_json::to_string_pretty(self)) {
+            let _ = std::fs::write(d.join("settings.json"), t);
         }
     }
 }
 
 pub fn run(force_glow: bool) {
     let marker = renderer_marker();
-    let crashed_before = marker.as_ref().is_some_and(|m| m.exists());
+    let crashed_before = marker.as_ref().and_then(|m| std::fs::read_to_string(m).ok()).is_some_and(|v| v == env!("CARGO_PKG_VERSION"));
     let force_glow = force_glow || crashed_before;
     if !force_glow {
         if let Some(m) = &marker {
-            let _ = std::fs::write(m, b"");
+            let _ = std::fs::write(m, env!("CARGO_PKG_VERSION"));
         }
     }
     // Only use DirectX 12 on Windows. Probing Vulkan loads the vendor's Vulkan driver, and some
@@ -68,13 +106,29 @@ pub fn run(force_glow: bool) {
         ..Default::default()
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        eframe::run_native("RAMWhere", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+        eframe::run_native("RAMWhere", options, Box::new(move |cc| Ok(Box::new(App::new(cc, force_glow)))))
     }));
-    let err = match result {
-        Ok(Ok(())) => return,
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => "the graphics driver rejected the renderer".to_string(),
+    let (err, graphics) = match result {
+        Ok(Ok(())) => {
+            // Closed normally, however early.
+            if let (false, Some(m)) = (force_glow, &marker) {
+                let _ = std::fs::remove_file(m);
+            }
+            return;
+        }
+        Ok(Err(e)) => (e.to_string(), true),
+        Err(p) => {
+            let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+            let msg = msg.unwrap_or_else(|| "unknown error".into());
+            let graphics = msg.contains("wgpu") || !RENDERER_OK.load(Ordering::Relaxed);
+            (msg, graphics)
+        }
     };
+    if !graphics {
+        // The window was working, so this is our bug and not something OpenGL would fix.
+        fatal(&format!("RAMWhere hit an internal error and had to close:\n\n{err}"));
+        return;
+    }
     // Some GPUs/VMs can't run the DirectX renderer; a fresh process can retry with OpenGL
     // (winit doesn't allow a second event loop in the same process).
     if !force_glow {
@@ -154,25 +208,36 @@ enum PoolCol {
 enum Msg {
     Snapshot(Box<Snapshot>),
     Owners(pooltags::ScanResult),
-    Deep(Result<DeepScan, String>),
+    Deep(Result<Box<(Snapshot, DeepScan)>, String>),
 }
 
 struct App {
     last_accent: Option<Color32>,
+    /// Frames drawn, up to the point where the renderer counts as working.
+    frames: u32,
+    glow: bool,
+    /// OpenGL is in use because an earlier DirectX start didn't finish.
+    gpu_marker: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     snap: Option<Arc<Snapshot>>,
     baseline: Option<Arc<Snapshot>>,
-    deep: Option<Arc<DeepScan>>,
+    /// The last Deep Scan, with the counters read just before it so the two describe the same moment.
+    deep: Option<Arc<(Snapshot, DeepScan)>>,
     use_deep: bool,
     owners: HashMap<String, TagOwner>,
     owners_requested: HashSet<String>,
     owner_scan_running: bool,
+    last_owner_scan: Option<Instant>,
+    /// When to look again for tags that turned up too soon after the last search.
+    owner_scan_due: Option<Instant>,
     owner_status: String,
     refreshing: bool,
     last_refresh: Instant,
-    auto_refresh: bool,
-    interval: f32,
+    settings: Settings,
+    saved_settings: Settings,
+    /// The remembered theme, while `--theme` overrides it for this run.
+    theme_to_keep: Option<egui::ThemePreference>,
     tab: Tab,
     deep_progress: Arc<AtomicU32>,
     deep_running: bool,
@@ -183,18 +248,20 @@ struct App {
     pool_filter: String,
     pool_sort: (PoolCol, bool),
     status: Option<(String, Instant)>,
-    theme_pref: egui::ThemePreference,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, glow: bool) -> Self {
         theme::apply(&cc.egui_ctx);
         crate::system_accent::start(&cc.egui_ctx);
-        cc.egui_ctx.set_theme(egui::ThemePreference::System);
+        let settings = Settings::load();
 
         let (tx, rx) = channel();
         let mut app = App {
             last_accent: None,
+            frames: 0,
+            glow,
+            gpu_marker: glow && renderer_marker().is_some_and(|m| m.exists()),
             tx,
             rx,
             snap: None,
@@ -204,11 +271,14 @@ impl App {
             owners: HashMap::new(),
             owners_requested: HashSet::new(),
             owner_scan_running: false,
+            last_owner_scan: None,
+            owner_scan_due: None,
             owner_status: "Waiting for first snapshot".into(),
             refreshing: false,
             last_refresh: Instant::now(),
-            auto_refresh: true,
-            interval: 3.0,
+            settings,
+            saved_settings: settings,
+            theme_to_keep: None,
             tab: Tab::Overview,
             deep_progress: Arc::new(AtomicU32::new(0)),
             deep_running: false,
@@ -219,7 +289,6 @@ impl App {
             pool_filter: String::new(),
             pool_sort: (PoolCol::Total, true),
             status: None,
-            theme_pref: egui::ThemePreference::System,
         };
         let args: Vec<String> = std::env::args().collect();
         let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str());
@@ -231,23 +300,22 @@ impl App {
             Some("help") => Tab::Help,
             _ => Tab::Overview,
         };
-        app.theme_pref = match arg("--theme") {
-            Some("light") => egui::ThemePreference::Light,
-            Some("dark") => egui::ThemePreference::Dark,
-            _ => egui::ThemePreference::System,
+        let theme = match arg("--theme") {
+            Some("light") => Some(egui::ThemePreference::Light),
+            Some("dark") => Some(egui::ThemePreference::Dark),
+            Some("system") => Some(egui::ThemePreference::System),
+            _ => None,
         };
-        cc.egui_ctx.set_theme(app.theme_pref);
+        if let Some(t) = theme {
+            app.theme_to_keep = Some(settings.theme);
+            app.settings.theme = t;
+            app.saved_settings = app.settings;
+        }
+        cc.egui_ctx.set_theme(app.settings.theme);
         if args.iter().any(|a| a == "--baseline") {
             app.baseline = Some(Arc::new(platform::collect()));
         }
         if args.iter().any(|a| a == "--deep") {
-            app.refresh(&cc.egui_ctx);
-            while app.snap.is_none() {
-                if let Ok(Msg::Snapshot(s)) = app.rx.recv() {
-                    app.refreshing = false;
-                    app.snap = Some(Arc::new(*s));
-                }
-            }
             app.start_deep(&cc.egui_ctx);
         }
         app.refresh(&cc.egui_ctx);
@@ -274,27 +342,24 @@ impl App {
             return;
         }
         let Some(snap) = &self.snap else { return };
-        let mut pool: Vec<&PoolTag> = snap.pool.iter().collect();
-        pool.sort_by_key(|t| std::cmp::Reverse(t.total()));
-        let mut want: Vec<(String, [u8; 4])> = pool
-            .iter()
-            .take(OWNER_SCAN_TOP)
-            .filter(|t| !self.owners_requested.contains(&t.tag))
-            .map(|t| (t.tag.clone(), t.raw))
-            .collect();
-        // Also look up anything that is growing, even if small.
-        if let Some(base) = &self.baseline {
-            let before: HashMap<&str, u64> = base.pool.iter().map(|t| (t.tag.as_str(), t.total())).collect();
-            for t in &snap.pool {
-                let grew = t.total() as i64 - *before.get(t.tag.as_str()).unwrap_or(&0) as i64;
-                if grew > 8 << 20 && !self.owners_requested.contains(&t.tag) && !want.iter().any(|w| w.0 == t.tag) {
-                    want.push((t.tag.clone(), t.raw));
-                }
-            }
-        }
-        if want.is_empty() {
+        // Looking for every tag costs about the same as looking for a few, since the time goes into
+        // reading the files. That way they're only read again when a sizeable new tag appears.
+        let new: Vec<&PoolTag> = snap.pool.iter().filter(|t| !self.owners_requested.contains(&t.tag)).collect();
+        if new.is_empty() {
             return;
         }
+        if let Some(last) = self.last_owner_scan {
+            if !new.iter().any(|t| t.total() >= OWNER_SCAN_MIN) {
+                return;
+            }
+            let wait = OWNER_SCAN_GAP.saturating_sub(last.elapsed());
+            if !wait.is_zero() {
+                self.owner_scan_due = Some(Instant::now() + wait);
+                ctx.request_repaint_after(wait);
+                return;
+            }
+        }
+        let want: Vec<(String, [u8; 4])> = new.iter().map(|t| (t.tag.clone(), t.raw)).collect();
         for (t, _) in &want {
             self.owners_requested.insert(t.clone());
         }
@@ -303,15 +368,14 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            load_driver_paths();
             let r = pooltags::scan(&platform::driver_files(), &want, descriptions());
-            driver_paths();
             let _ = tx.send(Msg::Owners(r));
             ctx.request_repaint();
         });
     }
 
     fn start_deep(&mut self, ctx: &egui::Context) {
-        let Some(snap) = self.snap.clone() else { return };
         self.deep_running = true;
         self.deep_error = None;
         self.deep_progress.store(0, Ordering::Relaxed);
@@ -321,10 +385,12 @@ impl App {
         std::thread::spawn(move || {
             let ctx2 = ctx.clone();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                platform::deep_scan(&snap, &|f| {
+                let snap = platform::collect();
+                let scan = platform::deep_scan(&snap, &|f| {
                     prog.store((f * 1000.0) as u32, Ordering::Relaxed);
                     ctx2.request_repaint_after(Duration::from_millis(100));
-                })
+                })?;
+                Ok(Box::new((snap, scan)))
             }))
             .unwrap_or_else(|_| Err("Deep Scan crashed. Please send the report to the developer.".into()));
             let _ = tx.send(Msg::Deep(r));
@@ -342,6 +408,7 @@ impl App {
                 }
                 Msg::Owners(r) => {
                     self.owner_scan_running = false;
+                    self.last_owner_scan = Some(Instant::now());
                     self.owner_status = format!(
                         "Searched {} driver files{}.",
                         r.files_scanned,
@@ -352,13 +419,12 @@ impl App {
                         // The simulated machine's leaking tag belongs to a simulated CrowdStrike driver.
                         self.owners.insert("Leak".into(), TagOwner { drivers: vec!["csagent.sys".into()], description: Some("Simulated leaking driver".into()) });
                     }
-                    self.maybe_scan_owners(ctx);
                 }
                 Msg::Deep(r) => {
                     self.deep_running = false;
                     match r {
                         Ok(d) => {
-                            self.deep = Some(Arc::new(d));
+                            self.deep = Some(Arc::from(d));
                             self.use_deep = true;
                         }
                         Err(e) => self.deep_error = Some(e),
@@ -368,10 +434,13 @@ impl App {
         }
     }
 
-    fn breakdown(&self) -> Option<Breakdown> {
-        let snap = self.snap.as_ref()?;
-        let deep = if self.use_deep { self.deep.as_deref() } else { None };
-        Some(breakdown::compute(snap, deep))
+    /// The counters behind the Overview and reports, and the Deep Scan to go with them if one is in
+    /// use. A scan always comes with the counters read just before it, never with newer ones.
+    fn shown(&self) -> Option<(&Snapshot, Option<&DeepScan>)> {
+        match self.deep.as_deref() {
+            Some((snap, scan)) if self.use_deep => Some((snap, Some(scan))),
+            _ => Some((self.snap.as_deref()?, None)),
+        }
     }
 
     fn set_status(&mut self, s: impl Into<String>) {
@@ -379,18 +448,22 @@ impl App {
     }
 
     fn report_text(&self) -> Option<String> {
-        let snap = self.snap.as_ref()?;
-        let bd = self.breakdown()?;
+        let (snap, deep) = self.shown()?;
+        let bd = breakdown::compute(snap, deep);
         let f = breakdown::findings(snap, &bd, &self.owners);
         let (offenders, unattributed) = culprits::compute(snap, &self.owners, self.baseline.as_deref(), driver_paths());
-        let mut t = report::text(snap, &bd, &f, &self.owners, self.deep.as_deref());
+        let mut t = String::new();
+        if deep.is_some() {
+            t.push_str(&format!("(Numbers from the Deep Scan, {}. Untick \"Use Deep Scan results\" on the Overview for live ones.)\n", ago(snap.taken_at)));
+        }
+        t.push_str(&report::text(snap, &bd, &f, &self.owners, deep));
         t.push_str(&report::culprits(&offenders, unattributed));
         Some(t)
     }
 
     fn save_report(&mut self) {
-        let (Some(text), Some(snap)) = (self.report_text(), self.snap.clone()) else { return };
-        let json = report::json(&snap, &self.owners, self.deep.as_deref());
+        let (Some(text), Some((snap, deep))) = (self.report_text(), self.shown()) else { return };
+        let json = report::json(snap, &self.owners, deep);
         let dir = report_dir();
         let stem = format!("RAMWhere-{}-{}", snap.computer_name, snap.taken_at);
         let txt = dir.join(format!("{stem}.txt"));
@@ -403,32 +476,32 @@ impl App {
 }
 
 fn report_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("USERPROFILE") {
-        let d = PathBuf::from(p).join("Desktop");
-        if d.is_dir() {
-            return d;
-        }
+    if let Some(d) = platform::desktop_dir() {
+        return d;
     }
     std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Lower-case driver file name -> full path, for "Open file location".
-fn driver_paths() -> &'static HashMap<String, String> {
-    static D: OnceLock<HashMap<String, String>> = OnceLock::new();
-    D.get_or_init(|| {
-        let mut m = HashMap::new();
-        for p in platform::driver_files() {
-            if let Some(n) = p.file_name() {
-                m.entry(n.to_string_lossy().to_ascii_lowercase()).or_insert_with(|| p.to_string_lossy().to_string());
-            }
-        }
-        m
+static DRIVER_PATHS: OnceLock<HashMap<String, String>> = OnceLock::new();
+static DESCRIPTIONS: OnceLock<HashMap<String, (String, String)>> = OnceLock::new();
+
+/// Lower-case driver file name -> full path, for "Open file location". Reads folders, so call it
+/// from a background thread; the UI uses `driver_paths`.
+fn load_driver_paths() -> &'static HashMap<String, String> {
+    DRIVER_PATHS.get_or_init(|| {
+        let name = |p: &std::path::Path| Some(p.file_name()?.to_string_lossy().to_ascii_lowercase());
+        platform::driver_files().iter().filter_map(|d| Some((name(&d.path)?, d.path.to_string_lossy().to_string()))).collect()
     })
 }
 
+/// The driver paths, or nothing while they're still being collected.
+fn driver_paths() -> &'static HashMap<String, String> {
+    static EMPTY: OnceLock<HashMap<String, String>> = OnceLock::new();
+    DRIVER_PATHS.get().unwrap_or_else(|| EMPTY.get_or_init(HashMap::new))
+}
+
 fn descriptions() -> &'static HashMap<String, (String, String)> {
-    static D: OnceLock<HashMap<String, (String, String)>> = OnceLock::new();
-    D.get_or_init(|| {
+    DESCRIPTIONS.get_or_init(|| {
         let mut m = HashMap::new();
         for p in platform::pooltag_txt_candidates() {
             if p.is_file() {
@@ -443,10 +516,7 @@ fn descriptions() -> &'static HashMap<String, (String, String)> {
 
 pub fn headless_report(out: &str, deep: bool) -> i32 {
     let snap = platform::collect();
-    let mut pool: Vec<&PoolTag> = snap.pool.iter().collect();
-    pool.sort_by_key(|t| std::cmp::Reverse(t.total()));
-    let want: Vec<(String, [u8; 4])> = pool.iter().take(OWNER_SCAN_TOP).map(|t| (t.tag.clone(), t.raw)).collect();
-    let owners = pooltags::scan(&platform::driver_files(), &want, descriptions()).owners;
+    // Before the slow driver search, so the scan and the counters describe the same moment.
     let mut deep_res = None;
     let mut deep_err = None;
     if deep {
@@ -455,20 +525,23 @@ pub fn headless_report(out: &str, deep: bool) -> i32 {
             Err(e) => deep_err = Some(e),
         }
     }
+    let want: Vec<(String, [u8; 4])> = snap.pool.iter().map(|t| (t.tag.clone(), t.raw)).collect();
+    let owners = pooltags::scan(&platform::driver_files(), &want, descriptions()).owners;
     let bd = breakdown::compute(&snap, deep_res.as_ref());
     let f = breakdown::findings(&snap, &bd, &owners);
     let mut text = report::text(&snap, &bd, &f, &owners, deep_res.as_ref());
-    let (offenders, unattributed) = culprits::compute(&snap, &owners, None, driver_paths());
+    let (offenders, unattributed) = culprits::compute(&snap, &owners, None, load_driver_paths());
     text.push_str(&report::culprits(&offenders, unattributed));
     if let Some(e) = deep_err {
         text.push_str(&format!("\nDeep Scan failed: {e}\n"));
     }
     let json = report::json(&snap, &owners, deep_res.as_ref());
-    let ok = std::fs::write(out, text).is_ok() && std::fs::write(format!("{out}.json"), json).is_ok();
-    if ok {
-        0
-    } else {
-        1
+    match std::fs::write(out, text).and_then(|_| std::fs::write(format!("{out}.json"), json)) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Couldn't write {out}: {e}");
+            1
+        }
     }
 }
 
@@ -501,6 +574,7 @@ pub fn color_for(key: &str) -> Color32 {
         "standby" => Color32::from_rgb(129, 199, 132),
         "available" => Color32::from_rgb(129, 199, 132),
         "free" => Color32::from_rgb(56, 142, 60),
+        "unread" => Color32::from_rgb(96, 125, 139),
         "bad" => Color32::BLACK,
         _ => Color32::GRAY,
     }
@@ -529,14 +603,33 @@ fn ago(ts: u64) -> String {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         theme::refresh(ui.ctx(), &mut self.last_accent);
-        renderer_started();
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
-        if self.auto_refresh && self.last_refresh.elapsed().as_secs_f32() >= self.interval {
-            self.refresh(&ctx);
+        // The third call means two frames reached the screen, so the graphics driver works.
+        if self.frames < 3 {
+            self.frames += 1;
+            ctx.request_repaint();
+            if self.frames == 3 {
+                RENDERER_OK.store(true, Ordering::Relaxed);
+                if let (false, Some(m)) = (self.glow, renderer_marker()) {
+                    let _ = std::fs::remove_file(m);
+                }
+            }
         }
-        if self.auto_refresh {
-            ctx.request_repaint_after(Duration::from_secs_f32(self.interval.max(0.5)));
+        self.poll(&ctx);
+        if let Some(due) = self.owner_scan_due {
+            if Instant::now() >= due {
+                self.owner_scan_due = None;
+                self.maybe_scan_owners(&ctx);
+            } else {
+                ctx.request_repaint_after(due - Instant::now());
+            }
+        }
+        if self.settings.auto_refresh {
+            let interval = Duration::from_secs_f32(self.settings.interval);
+            if self.last_refresh.elapsed() >= interval {
+                self.refresh(&ctx);
+            }
+            ctx.request_repaint_after(interval.saturating_sub(self.last_refresh.elapsed()).max(Duration::from_millis(50)));
         }
 
         let pal = palette(ui);
@@ -566,8 +659,22 @@ impl eframe::App for App {
                     }
                     ui.add_space(10.0);
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let theme = &mut self.settings.theme;
+                    for (pref, label) in [(egui::ThemePreference::Dark, "Dark"), (egui::ThemePreference::Light, "Light"), (egui::ThemePreference::System, "System")] {
+                        if ui.selectable_value(theme, pref, label).changed() {
+                            ui.ctx().set_theme(pref);
+                            self.theme_to_keep = None;
+                        }
+                    }
+                    ui.label(RichText::new("Theme").color(pal.weak));
+                });
             });
         });
+        if self.settings != self.saved_settings {
+            self.saved_settings = self.settings;
+            Settings { theme: self.theme_to_keep.unwrap_or(self.settings.theme), ..self.settings }.save();
+        }
 
         let status_frame = egui::Frame::new().fill(pal.card).inner_margin(egui::Margin::symmetric(16, 6)).stroke(Stroke::new(1.0, pal.card_stroke));
         egui::Panel::bottom("status").frame(status_frame).show(ui, |ui| {
@@ -599,7 +706,7 @@ impl eframe::App for App {
                 Tab::Processes => self.processes(ui),
                 Tab::Drivers => self.drivers(ui),
                 Tab::Deep => self.deep_tab(ui, &ctx),
-                Tab::Help => help(ui),
+                Tab::Help => self.help(ui),
             }
         });
     }
@@ -608,7 +715,7 @@ impl eframe::App for App {
 impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = palette(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
             let segs = [(0.0, 0.4, "apps"), (0.4, 0.68, "nonpaged"), (0.68, 0.84, "paged"), (0.84, 1.0, "standby")];
             for (a, b, k) in segs {
@@ -624,26 +731,28 @@ impl App {
             if ui.add_enabled(!self.refreshing, egui::Button::new("Refresh")).clicked() {
                 self.refresh(ctx);
             }
-            ui.checkbox(&mut self.auto_refresh, "Auto");
-            if self.auto_refresh {
+            ui.checkbox(&mut self.settings.auto_refresh, "Auto");
+            // Controls that don't apply are greyed out, not hidden, so the rest of the bar never moves.
+            ui.add_enabled_ui(self.settings.auto_refresh, |ui| {
                 egui::ComboBox::from_id_salt("interval")
                     .width(60.0)
-                    .selected_text(format!("{} s", self.interval))
+                    .selected_text(format!("{} s", self.settings.interval))
                     .show_ui(ui, |ui| {
-                        for v in [1.0, 3.0, 10.0, 30.0] {
-                            ui.selectable_value(&mut self.interval, v, format!("{v} s"));
+                        for v in INTERVALS {
+                            ui.selectable_value(&mut self.settings.interval, v, format!("{v} s"));
                         }
                     });
-            }
+            });
             ui.separator();
             let base_label = match &self.baseline {
                 Some(b) => format!("Baseline set {}", ago(b.taken_at)),
                 None => "Set baseline".into(),
             };
-            if ui.button(base_label).on_hover_text("Remember these numbers so every table shows how much each item has grown since now. Leave it running to catch a leak.").clicked() {
+            let base_button = egui::Button::new(base_label).min_size(egui::vec2(190.0, 0.0));
+            if ui.add(base_button).on_hover_text("Remember these numbers so every table shows how much each item has grown since now. Leave it running to catch a leak.").clicked() {
                 self.baseline = self.snap.clone();
             }
-            if self.baseline.is_some() && ui.small_button("Clear").on_hover_text("Clear baseline").clicked() {
+            if ui.add_enabled(self.baseline.is_some(), egui::Button::new("Clear")).on_hover_text("Clear baseline").clicked() {
                 self.baseline = None;
             }
             ui.separator();
@@ -661,28 +770,18 @@ impl App {
                 ui.separator();
                 let b = egui::Button::new(RichText::new("Restart as administrator").strong().color(theme::text_on(pal.accent))).fill(pal.accent);
                 if ui.add(b).on_hover_text("Unlocks the standby/modified breakdown and Deep Scan").clicked() {
-                    match platform::relaunch_elevated() {
+                    match platform::relaunch_elevated(if self.glow { "--glow" } else { "" }) {
                         Ok(()) => std::process::exit(0),
                         Err(e) => self.set_status(e),
                     }
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let before = self.theme_pref;
-                for (pref, label) in [(egui::ThemePreference::Dark, "Dark"), (egui::ThemePreference::Light, "Light"), (egui::ThemePreference::System, "System")] {
-                    ui.selectable_value(&mut self.theme_pref, pref, label);
-                }
-                ui.label(RichText::new("Theme").color(pal.weak));
-                if self.theme_pref != before {
-                    ui.ctx().set_theme(self.theme_pref);
-                }
-            });
         });
     }
 
     fn overview(&mut self, ui: &mut egui::Ui) {
-        let snap = self.snap.clone().unwrap();
-        let Some(bd) = self.breakdown() else { return };
+        let Some((snap, deep)) = self.shown().map(|(s, d)| (s.clone(), d.cloned())) else { return };
+        let bd = breakdown::compute(&snap, deep.as_ref());
         let findings = breakdown::findings(&snap, &bd, &self.owners);
         let base_bd = self.baseline.as_ref().map(|b| breakdown::compute(b, None));
         let base_map: HashMap<&str, u64> = base_bd.as_ref().map(|b| b.categories.iter().map(|c| (c.key, c.bytes)).collect()).unwrap_or_default();
@@ -691,14 +790,26 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // Leave room for the scroll bar so cards don't run under it.
             ui.set_max_width(ui.available_width() - 14.0);
-            ui.horizontal_wrapped(|ui| {
+            let gap = bd.in_use.saturating_sub(bd.task_manager_sum);
+            let committed = format!("{} / {}", fmt_bytes(snap.commit_total), fmt_bytes(snap.commit_limit));
+            let stats = [
+                ("Installed RAM", fmt_bytes(bd.installed), "Physical memory in the machine", None),
+                ("In use", fmt_bytes(bd.in_use), "Same idea as Task Manager's \"In use\"", None),
+                ("Task Manager's list adds up to", fmt_bytes(bd.task_manager_sum), "Sum of the Memory column across every process", None),
+                ("Hidden from Task Manager", fmt_bytes(gap), "The gap this tool explains", Some(color_for("unexplained"))),
+                ("Committed", committed, "Memory promised to programs, against RAM + pagefile", None),
+            ];
+            // Cards don't wrap by themselves, and an overflowing row would widen the whole page.
+            let per_row = ((ui.available_width() + 12.0) / 236.0).floor().max(1.0) as usize;
+            ui.scope(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                let gap = bd.in_use.saturating_sub(bd.task_manager_sum);
-                stat(ui, "Installed RAM", &fmt_bytes(bd.installed), "Physical memory in the machine", None);
-                stat(ui, "In use", &fmt_bytes(bd.in_use), "Same idea as Task Manager's \"In use\"", None);
-                stat(ui, "Task Manager's list adds up to", &fmt_bytes(bd.task_manager_sum), "Sum of the Memory column across every process", None);
-                stat(ui, "Hidden from Task Manager", &fmt_bytes(gap), "The gap this tool explains", Some(color_for("unexplained")));
-                stat(ui, "Committed", &format!("{} / {}", fmt_bytes(snap.commit_total), fmt_bytes(snap.commit_limit)), "Memory promised to programs, against RAM + pagefile", None);
+                for row in stats.chunks(per_row) {
+                    ui.horizontal(|ui| {
+                        for (title, value, hint, accent) in row {
+                            stat(ui, title, value, hint, *accent);
+                        }
+                    });
+                }
             });
             ui.add_space(14.0);
 
@@ -711,7 +822,7 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(&mut self.use_deep, "Use Deep Scan results");
                             if let Some(d) = &self.deep {
-                                ui.label(RichText::new(format!("scanned {}", ago(d.taken_at))).color(pal.weak));
+                                ui.label(RichText::new(format!("scanned {}", ago(d.1.taken_at))).color(pal.weak));
                             }
                         });
                     }
@@ -733,6 +844,7 @@ impl App {
                 (Group::Reclaimable, "Cache & reclaimable", "Counts as available: Windows reuses it on demand"),
                 (Group::Free, "Free", ""),
                 (Group::Reserved, "Not usable by Windows", ""),
+                (Group::Unknown, "Unknown", "Pages the Deep Scan couldn't read"),
             ];
             for (g, title, sub) in groups {
                 let mut cats: Vec<&Category> = bd.categories.iter().filter(|c| c.group == g && (c.bytes > 0 || c.key == "unexplained")).collect();
@@ -813,7 +925,7 @@ impl App {
             ui.label(
                 RichText::new(
                     "Each entry adds up what a product uses across its processes and drivers. \"Hidden\" is memory that never appears \
-under its name in Task Manager: kernel memory held by its drivers, and its memory that Windows has compressed or paged out.",
+under its name in Task Manager: kernel memory held by its drivers, and an estimate of its share of the Memory Compression store.",
                 )
                 .color(pal.weak),
             );
@@ -874,7 +986,7 @@ under its name in Task Manager: kernel memory held by its drivers, and its memor
             let parts = [
                 ("In RAM, visible in Task Manager", o.private_ram, color_for("apps")),
                 ("Kernel memory (hidden)", o.kernel_pool, color_for("nonpaged")),
-                ("Compressed / paged out (hidden)", o.compressed, color_for("compression")),
+                ("Compressed (hidden, estimate)", o.compressed, color_for("compression")),
                 ("Virtual machines", o.vm, color_for("vm")),
             ];
             let total = o.total().max(1);
@@ -900,8 +1012,9 @@ under its name in Task Manager: kernel memory held by its drivers, and its memor
                     job.append(&fmt_bytes(b), 0.0, egui::TextFormat { font_id: egui::FontId::monospace(12.5), color: pal.text, ..Default::default() });
                     ui.label(job);
                 }
-                if let Some(g) = o.pool_growth.filter(|g| g.unsigned_abs() >= 1 << 20) {
-                    ui.label(RichText::new(format!("kernel {} since baseline", fmt_delta(g))).monospace().color(if g > 0 { color_for("nonpaged") } else { pal.weak }));
+                for (what, growth) in [("kernel", o.pool_growth), ("processes", o.private_growth)] {
+                    let Some(g) = growth.filter(|g| g.unsigned_abs() >= 1 << 20) else { continue };
+                    ui.label(RichText::new(format!("{what} {} since baseline", fmt_delta(g))).monospace().color(if g > 0 { color_for("nonpaged") } else { pal.weak }));
                 }
             });
             ui.add_space(4.0);
@@ -991,7 +1104,8 @@ under its name in Task Manager: kernel memory held by its drivers, and its memor
         let mut rows: Vec<Row> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
         for p in &snap.procs {
-            if !filter.is_empty() && !p.name.to_lowercase().contains(&filter) && !p.pid.to_string().contains(&filter) {
+            // Not by PID when grouped, or a group would only add up some of its processes.
+            if !filter.is_empty() && !p.name.to_lowercase().contains(&filter) && (self.group_procs || !p.pid.to_string().contains(&filter)) {
                 continue;
             }
             let special = special_kind(&p.name).is_some();
@@ -1021,12 +1135,21 @@ under its name in Task Manager: kernel memory held by its drivers, and its memor
                     g.commit += r.commit;
                     g.threads += r.threads;
                     g.handles += r.handles;
-                    g.delta = g.delta.zip(r.delta).map(|(a, b)| a + b);
                     continue;
                 }
                 by_name.insert(p.name.to_lowercase(), rows.len());
             }
             rows.push(r);
+        }
+        // For groups, compare totals: processes that have ended since the baseline count too.
+        if let (true, Some(b)) = (self.group_procs, &self.baseline) {
+            let mut before: HashMap<String, u64> = HashMap::new();
+            for p in &b.procs {
+                *before.entry(p.name.to_lowercase()).or_default() += shown(p);
+            }
+            for r in &mut rows {
+                r.delta = Some(r.private as i64 - *before.get(&r.name.to_lowercase()).unwrap_or(&0) as i64);
+            }
         }
         let (col, desc) = self.proc_sort;
         rows.sort_by(|a, b| {
@@ -1078,7 +1201,7 @@ under its name in Task Manager: kernel memory held by its drivers, and its memor
                     cols.push((ProcCol::Delta, "Δ private"));
                 }
                 for (c, label) in cols {
-                    h.col(|ui| sort_header(ui, label, c, &mut sort));
+                    h.col(|ui| sort_header(ui, label, c, !matches!(c, ProcCol::Name | ProcCol::Pid), &mut sort));
                 }
             })
             .body(|body| {
@@ -1126,7 +1249,7 @@ to find who uses each one. A tag that keeps growing after you set a baseline is 
                 ui.spinner();
             }
             ui.weak(&self.owner_status);
-            if descriptions().is_empty() {
+            if DESCRIPTIONS.get().is_some_and(|d| d.is_empty()) {
                 ui.weak("· Tip: drop Microsoft's pooltag.txt next to the exe for more descriptions");
             }
         });
@@ -1159,7 +1282,11 @@ to find who uses each one. A tag that keeps growing after you set a baseline is 
                 PoolCol::Total => a.0.total().cmp(&b.0.total()),
                 PoolCol::Allocs => (a.0.paged_outstanding + a.0.nonpaged_outstanding).cmp(&(b.0.paged_outstanding + b.0.nonpaged_outstanding)),
                 PoolCol::Delta => a.2.unwrap_or(0).cmp(&b.2.unwrap_or(0)),
-                PoolCol::Owner => a.1.drivers.first().cmp(&b.1.drivers.first()),
+                PoolCol::Owner => match (a.1.drivers.first(), b.1.drivers.first()) {
+                    (Some(a), Some(b)) => a.to_lowercase().cmp(&b.to_lowercase()),
+                    // Tags without a driver go last, whichever way it's sorted.
+                    (a, b) => return b.is_some().cmp(&a.is_some()),
+                },
             };
             if desc {
                 o.reverse()
@@ -1196,7 +1323,7 @@ to find who uses each one. A tag that keeps growing after you set a baseline is 
                 }
                 cols.push((PoolCol::Owner, "Likely driver"));
                 for (c, label) in cols {
-                    h.col(|ui| sort_header(ui, label, c, &mut sort));
+                    h.col(|ui| sort_header(ui, label, c, !matches!(c, PoolCol::Tag | PoolCol::Owner), &mut sort));
                 }
                 h.col(|ui| {
                     ui.strong("Description");
@@ -1217,7 +1344,11 @@ to find who uses each one. A tag that keeps growing after you set a baseline is 
                     }
                     row.col(|ui| {
                         if o.drivers.is_empty() {
-                            ui.weak(if self.owners.contains_key(&t.tag) { "not found" } else { "…" });
+                            ui.weak(match self.owners.contains_key(&t.tag) {
+                                true => "not found",
+                                false if self.owner_scan_running || self.owner_scan_due.is_some() => "…",
+                                false => "not looked up yet",
+                            });
                         } else {
                             ui.label(o.drivers[0].as_str()).on_hover_text(format!("Candidates: {}", o.drivers.join(", ")));
                             if o.drivers.len() > 1 {
@@ -1257,7 +1388,8 @@ It takes a few seconds and needs administrator rights.",
         if let Some(e) = &self.deep_error {
             ui.colored_label(severity_color(Severity::Warning), e);
         }
-        let Some(d) = self.deep.clone() else { return };
+        let Some(deep) = self.deep.clone() else { return };
+        let d = &deep.1;
         let pal = palette(ui);
         ui.add_space(8.0);
         ui.label(RichText::new(format!(
@@ -1496,6 +1628,7 @@ fn stacked_bar(ui: &mut egui::Ui, bd: &Breakdown) {
         Group::Reclaimable => 1,
         Group::Free => 2,
         Group::Reserved => 3,
+        Group::Unknown => 4,
     };
     order.sort_by_key(|c| (rank(c.group), std::cmp::Reverse(c.bytes)));
     ui.painter().rect_filled(rect, 8.0, pal.track);
@@ -1559,7 +1692,8 @@ fn delta_label(ui: &mut egui::Ui, d: i64) {
     });
 }
 
-fn sort_header<C: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, col: C, sort: &mut (C, bool)) {
+/// `biggest_first` is the direction the first click sorts in.
+fn sort_header<C: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, col: C, biggest_first: bool, sort: &mut (C, bool)) {
     let active = sort.0 == col;
     let pal = palette(ui);
     let text = RichText::new(label).strong().color(if active { pal.accent } else { pal.text });
@@ -1578,31 +1712,62 @@ fn sort_header<C: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, col: C, sort
         if active {
             sort.1 = !sort.1;
         } else {
-            *sort = (col, true);
+            *sort = (col, biggest_first);
         }
     }
 }
 
-fn help(ui: &mut egui::Ui) {
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(900.0);
-        let sections: [(&str, &str); 9] = [
-            ("Why doesn't Task Manager add up?", "Task Manager's Memory column shows each process's private working set: pages only that process uses, and only those in RAM right now. It leaves out the kernel and drivers, the Memory Compression store, shared DLLs and mapped files, the file cache, page tables and VBS. On a typical work laptop these add up to several gigabytes."),
-            ("Standby is not \"used\"", "Windows fills spare RAM with a cache of recently used files and pages (the standby list). It's handed back instantly when a program needs memory, so it counts as available. A small \"free\" number is normal and healthy."),
-            ("Memory Compression", "Instead of writing idle app memory to the pagefile, Windows compresses it and keeps it in a hidden process called Memory Compression. A big number means apps have allocated a lot they aren't actively using. Look at the Committed column in Processes to see who."),
-            ("Nonpaged / paged pool", "Memory the kernel and drivers allocate for themselves. It's tagged with a 4-character tag per allocation type. Antivirus/EDR, DLP, VPN, network, storage and graphics drivers are the usual heavy users, and a leaking driver shows up as a tag that only ever grows. Set a baseline, leave the app running, then sort the Drivers tab by Δ."),
-            ("Shared / mapped memory", "DLLs, EXEs and memory-mapped files are shared between every process that uses them, so no single process \"owns\" them and Task Manager counts none of them. Browsers and Electron apps (Teams, Slack, VS Code) also use big shared memory sections."),
-            ("Hardware reserved", "RAM the firmware keeps for itself or gives to integrated graphics before Windows starts. You can sometimes change the graphics share in the BIOS/UEFI."),
-            ("Virtual machines / WSL2", "WSL2, Docker Desktop, Windows Sandbox and Hyper-V VMs run in vmmem processes. `wsl --shutdown` releases WSL2 memory; `.wslconfig` caps it."),
-            ("Secure System / VBS", "With virtualization-based security (Credential Guard, memory integrity / HVCI), part of Windows runs in an isolated secure kernel. Its memory shows as Secure System, and some is held by the hypervisor and never visible to Windows at all."),
-            ("Deep Scan", "Reads the page frame database: one entry per physical page saying what it's used for (process private, mapped file, page table, pool, driver locked, and so on) and which list it's on. Because every page is counted exactly once, nothing can hide. Needs administrator rights."),
-        ];
-        for (title, body) in sections {
-            ui.add_space(8.0);
-            ui.label(RichText::new(title).strong().size(16.0));
-            ui.label(body);
-        }
-        ui.add_space(12.0);
-        ui.weak(format!("RAMWhere v{}. Command line: --report <file> [--deep] writes a text + JSON report without opening a window; --glow uses OpenGL instead of DirectX.", env!("CARGO_PKG_VERSION")));
-    });
+impl App {
+    fn help(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(900.0);
+            let sections: [(&str, &str); 9] = [
+                ("Why doesn't Task Manager add up?", "Task Manager's Memory column shows each process's private working set: pages only that process uses, and only those in RAM right now. It leaves out the kernel and drivers, the Memory Compression store, shared DLLs and mapped files, the file cache, page tables and VBS. On a typical work laptop these add up to several gigabytes."),
+                ("Standby is not \"used\"", "Windows fills spare RAM with a cache of recently used files and pages (the standby list). It's handed back instantly when a program needs memory, so it counts as available. A small \"free\" number is normal and healthy."),
+                ("Memory Compression", "Instead of writing idle app memory to the pagefile, Windows compresses it and keeps it in a hidden process called Memory Compression. A big number means apps have allocated a lot they aren't actively using. Look at the Committed column in Processes to see who."),
+                ("Nonpaged / paged pool", "Memory the kernel and drivers allocate for themselves. It's tagged with a 4-character tag per allocation type. Antivirus/EDR, DLP, VPN, network, storage and graphics drivers are the usual heavy users, and a leaking driver shows up as a tag that only ever grows. Set a baseline, leave the app running, then sort the Drivers tab by Δ."),
+                ("Shared / mapped memory", "DLLs, EXEs and memory-mapped files are shared between every process that uses them, so no single process \"owns\" them and Task Manager counts none of them. Browsers and Electron apps (Teams, Slack, VS Code) also use big shared memory sections."),
+                ("Hardware reserved", "RAM the firmware keeps for itself or gives to integrated graphics before Windows starts. You can sometimes change the graphics share in the BIOS/UEFI."),
+                ("Virtual machines / WSL2", "WSL2, Docker Desktop, Windows Sandbox and Hyper-V VMs run in vmmem processes. `wsl --shutdown` releases WSL2 memory; `.wslconfig` caps it."),
+                ("Secure System / VBS", "With virtualization-based security (Credential Guard, memory integrity / HVCI), part of Windows runs in an isolated secure kernel. Its memory shows as Secure System, and some is held by the hypervisor and never visible to Windows at all."),
+                ("Deep Scan", "Reads the page frame database: one entry per physical page saying what it's used for (process private, mapped file, page table, pool, driver locked, and so on) and which list it's on. Because every page is counted exactly once, nothing can hide. Needs administrator rights."),
+            ];
+            for (title, body) in sections {
+                ui.add_space(8.0);
+                ui.label(RichText::new(title).strong().size(16.0));
+                ui.label(body);
+            }
+            if self.gpu_marker {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Running on OpenGL").strong().size(16.0));
+                ui.label("DirectX didn't finish starting last time, so RAMWhere uses OpenGL until its next update. If that was only an interrupted start, you can switch back.");
+                if ui.button("Try DirectX next time").clicked() {
+                    if let Some(m) = renderer_marker() {
+                        let _ = std::fs::remove_file(m);
+                    }
+                    self.gpu_marker = false;
+                    self.set_status("RAMWhere will try DirectX the next time it starts");
+                }
+            }
+            ui.add_space(12.0);
+            ui.weak(format!("RAMWhere v{}. Command line: --report <file> [--deep] writes a text + JSON report without opening a window; --glow uses OpenGL instead of DirectX.", env!("CARGO_PKG_VERSION")));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_round_trip() {
+        let s = Settings { theme: egui::ThemePreference::Light, auto_refresh: false, interval: 10.0 };
+        assert!(Settings::parse(&serde_json::to_string(&s).unwrap()) == s);
+    }
+
+    #[test]
+    fn bad_settings_fall_back() {
+        assert!(Settings::parse("not json") == Settings::default());
+        assert!(Settings::parse(r#"{"interval": -5.0}"#) == Settings::default());
+    }
 }

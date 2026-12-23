@@ -20,6 +20,8 @@ pub enum Group {
     InUse,
     Reclaimable,
     Free,
+    /// Windows refused to say what these pages are.
+    Unknown,
 }
 
 #[derive(Clone, Debug)]
@@ -158,14 +160,16 @@ fn compute_level1(snap: &Snapshot) -> Breakdown {
         Some(l) => (l.zeroed + l.free, Some(l.standby()), l.modified + l.modified_no_write),
         None => (0, None, 0),
     };
-    let in_use = visible.saturating_sub(snap.available).saturating_sub(modified);
+    // Take "available" from the same reading as the lists shown, so the total adds up exactly.
+    let available = standby.map_or(snap.available, |sb| sb + free);
+    let in_use = visible.saturating_sub(available).saturating_sub(modified);
 
     let mut cats = vec![cat("reserved", "Hardware / firmware reserved", installed - visible, Group::Reserved, Confidence::Exact, EXPLAIN_RESERVED)];
 
-    let file_cache = snap.file_cache_ws.unwrap_or(0);
-    let known = [s.apps_private, s.mem_compression, s.vm, s.secure_system, s.registry, snap.nonpaged_pool, file_cache];
-    let known_sum: u64 = known.iter().sum();
-    let left = in_use.saturating_sub(known_sum);
+    let known = [s.apps_private, s.mem_compression, s.vm, s.secure_system, s.registry, snap.nonpaged_pool];
+    let left = in_use.saturating_sub(known.iter().sum());
+    let file_cache = snap.file_cache_ws.unwrap_or(0).min(left);
+    let left = left - file_cache;
     let paged = snap.paged_pool.min(left);
     let remainder = left - paged;
 
@@ -176,8 +180,10 @@ fn compute_level1(snap: &Snapshot) -> Breakdown {
     cats.push(cat("registry", "Registry", s.registry, Group::InUse, Confidence::Exact, EXPLAIN_REGISTRY));
     cats.push(cat("nonpaged", "Kernel nonpaged pool (drivers)", snap.nonpaged_pool, Group::InUse, Confidence::Exact, EXPLAIN_NONPAGED));
     cats.push(cat("paged", "Kernel paged pool (drivers)", paged, Group::InUse, Confidence::Estimate, EXPLAIN_PAGED));
-    if snap.file_cache_ws.is_some() {
-        cats.push(cat("filecache", "System file cache", file_cache, Group::InUse, Confidence::Exact, EXPLAIN_FILECACHE));
+    if let Some(full) = snap.file_cache_ws {
+        // Cut down when the counters disagree, so it may be too low.
+        let confidence = if file_cache < full { Confidence::Estimate } else { Confidence::Exact };
+        cats.push(cat("filecache", "System file cache", file_cache, Group::InUse, confidence, EXPLAIN_FILECACHE));
     }
     cats.push(cat(
         "unexplained",
@@ -210,7 +216,9 @@ driver code. Run a Deep Scan (needs admin) to split this up exactly.",
 
 fn compute_deep(snap: &Snapshot, d: &DeepScan) -> Breakdown {
     let scanned = d.pages_scanned * d.page_size;
-    let installed = installed_of(snap, scanned);
+    // Pages in chunks Windows refused to describe. They're ordinary RAM, not hardware reserved.
+    let unread = d.ranges_bytes.saturating_sub(scanned);
+    let installed = installed_of(snap, scanned + unread);
     let s = special_sums(snap);
 
     // Active + transition pages per use; modified is reported on its own, like Task Manager does.
@@ -220,7 +228,7 @@ fn compute_deep(snap: &Snapshot, d: &DeepScan) -> Breakdown {
     let free = d.list_total(0) + d.list_total(1);
     let bad = d.list_total(5);
 
-    let mut cats = vec![cat("reserved", "Hardware / firmware reserved", installed - scanned, Group::Reserved, Confidence::Exact, EXPLAIN_RESERVED)];
+    let mut cats = vec![cat("reserved", "Hardware / firmware reserved", installed - scanned - unread, Group::Reserved, Confidence::Exact, EXPLAIN_RESERVED)];
 
     // Split "process private" into the OS pseudo-processes and real apps.
     let mut private = act(0);
@@ -264,6 +272,10 @@ fn compute_deep(snap: &Snapshot, d: &DeepScan) -> Breakdown {
     cats.push(cat("free", "Free", free, Group::Free, Confidence::Exact, EXPLAIN_FREE));
     if bad > 0 {
         cats.push(cat("bad", "Bad pages", bad, Group::Reserved, Confidence::Exact, "Pages Windows has taken out of use because they failed a memory test. Possible failing RAM."));
+    }
+
+    if unread > 0 {
+        cats.push(cat("unread", "Couldn't be read", unread, Group::Unknown, Confidence::Remainder, "Windows refused to describe these pages, so they could be in use or free. Try the Deep Scan again."));
     }
 
     let in_use = cats.iter().filter(|c| c.group == Group::InUse).map(|c| c.bytes).sum();
@@ -382,7 +394,7 @@ points at a leaking driver; update or remove it.",
             out.push(Finding {
                 severity: Severity::Notice,
                 title: format!("{} (PID {}) has {} committed", top.name, top.pid, fmt_bytes(top.private_commit)),
-                detail: format!("{} of that is in RAM right now; the rest is compressed or in the pagefile.", fmt_bytes(top.private_ws)),
+                detail: format!("{} of that is in RAM right now; the rest is compressed, in the pagefile, or reserved but never used.", fmt_bytes(top.private_ws)),
             });
         }
     }
@@ -409,6 +421,31 @@ mod tests {
         let bd = compute(&snap, None);
         let sum: u64 = bd.categories.iter().map(|c| c.bytes).sum();
         assert_eq!(sum, bd.installed);
+    }
+
+    #[test]
+    fn level1_adds_up_when_counters_disagree() {
+        let mut snap = crate::platform::mock_snapshot();
+        // Read a moment apart from the page lists, and a file cache bigger than what's left.
+        snap.available -= 50 << 20;
+        snap.file_cache_ws = Some(12 << 30);
+        let bd = compute(&snap, None);
+        let sum: u64 = bd.categories.iter().map(|c| c.bytes).sum();
+        assert_eq!(sum, bd.installed);
+    }
+
+    #[test]
+    fn unread_pages_are_not_called_reserved() {
+        let snap = crate::platform::mock_snapshot();
+        let full = crate::platform::mock_deep(&snap);
+        let mut partial = full.clone();
+        partial.by_use_list[1][6] -= 128 << 20;
+        partial.pages_scanned -= (128 << 20) / partial.page_size;
+        let get = |d: &DeepScan, k: &str| compute(&snap, Some(d)).categories.iter().find(|c| c.key == k).map_or(0, |c| c.bytes);
+        assert_eq!(get(&partial, "reserved"), get(&full, "reserved"));
+        assert_eq!(get(&partial, "unread"), 128 << 20);
+        let bd = compute(&snap, Some(&partial));
+        assert_eq!(bd.categories.iter().map(|c| c.bytes).sum::<u64>(), bd.installed);
     }
 
     #[test]

@@ -13,13 +13,13 @@ pub use self::windows::*;
 
 #[cfg(not(windows))]
 mod fallback {
-    use crate::model::{DeepScan, Snapshot};
+    use crate::model::{DeepScan, DriverFile, Snapshot};
     use std::path::PathBuf;
 
     pub fn collect() -> Snapshot {
         super::mock::mock_snapshot_jittered()
     }
-    pub fn driver_files() -> Vec<PathBuf> {
+    pub fn driver_files() -> Vec<DriverFile> {
         Vec::new()
     }
     pub fn pooltag_txt_candidates() -> Vec<PathBuf> {
@@ -32,7 +32,10 @@ mod fallback {
         }
         Ok(super::mock::mock_deep(snap))
     }
-    pub fn relaunch_elevated() -> Result<(), String> {
+    pub fn desktop_dir() -> Option<PathBuf> {
+        None
+    }
+    pub fn relaunch_elevated(_args: &str) -> Result<(), String> {
         Err("Only available on Windows".into())
     }
     pub fn is_simulated() -> bool {
